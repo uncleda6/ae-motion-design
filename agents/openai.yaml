@@ -1,0 +1,4 @@
+interface:
+  display_name: "AE 动画动态感设计"
+  short_description: "把旁白转成有节奏的分层动作，在 After Effects 里设计、制作和审片"
+  default_prompt: "使用 $ae-motion-design，根据旁白设计每场的主动作、次级反应和落点，在 AE 中制作并检查关键帧画面。"
