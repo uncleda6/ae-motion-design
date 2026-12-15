@@ -1,0 +1,61 @@
+// Optional, active test for an isolated, editable draft. Loading only defines a function.
+// Move the clock by three frames, then change one static slider. Restore both even on error.
+function testAERetime(o) {
+    function need(v,msg){if(!v)throw new Error("testAERetime: "+msg);}
+    need(o && o.draft===true && o.clock && o.slider, "requires a test draft, a clock layer and a slider");
+    var clock=o.clock, slider=o.slider, dt=3*clock.containingComp.frameDuration;
+    need(!clock.locked && !slider.numKeys && !slider.expression && slider.matchName==="ADBE Slider Control-0001",
+         "use an unlocked clock and a static Slider Control");
+    var start=clock.startTime, original=slider.value, eps=0.001;
+    need(typeof o.changeTo==="number" && isFinite(o.changeTo) && Math.abs(o.changeTo-original)>eps,"set a different value");
+    function delta(a,b) {
+        var d=0,i;
+        if(typeof a==="number")return Math.abs(a-b);
+        need(a && a.length && b && a.length===b.length,"numeric scalar/vector properties only");
+        for(i=0;i<a.length;i++)d=Math.max(d,Math.abs(a[i]-b[i]));
+        return d;
+    }
+    function read(w,offset){
+        need(w.p && typeof w.t==="number" && isFinite(w.t),"each probe needs p and local t in seconds");
+        var x=w.p.valueAtTime(w.t+offset,false), j;
+        if(w.p.canSetExpression && w.p.expression)need(w.p.expressionEnabled && !w.p.expressionError,"bad expression on "+w.p.name);
+        if(typeof x==="number")need(isFinite(x),"non-finite value");
+        else {
+            need(x && x.length && typeof x!=="string","numeric vectors only");
+            for(j=0;j<x.length;j++)need(typeof x[j]==="number" && isFinite(x[j]),"non-numeric vector");
+        }
+        return x;
+    }
+    var follows=o.follows, shared=o.shared, fixed=o.fixed||[], result={shift:dt,issues:[],tested:0}, i;
+    need(follows && follows.length && shared && shared.length,"give moving followers and slider dependents");
+    function snapshot(set){
+        var vals=[],j;
+        for(j=0;j<set.length;j++)vals.push(read(set[j],0));
+        return vals;
+    }
+    function verify(set,baseline,offset,change,phase){
+        var j,d;
+        for(j=0;j<set.length;j++) {
+            d=delta(baseline[j],read(set[j],offset));
+            result.tested++;
+            if(change ? d<=eps : d>eps)
+                result.issues.push(phase+" ["+j+"] "+(set[j].name||set[j].p.name)+" delta="+d);
+        }
+    }
+    var a=snapshot(follows), b=snapshot(shared), c=snapshot(fixed);
+    try {
+        clock.startTime=start+dt;
+        verify(follows,a,dt,false,"three-frame shift mismatch");
+        verify(follows,a,0,true,"no measurable shift here; check clock or sample time");
+        verify(fixed,c,0,false,"unintended clock dependency");
+    } finally {clock.startTime=start;}
+    try {
+        slider.setValue(o.changeTo);
+        verify(shared,b,0,true,"no slider response here; check binding or sample time");
+        verify(fixed,c,0,false,"unintended slider dependency");
+    } finally {slider.setValue(original);}
+    verify(follows,a,0,false,"clock restore mismatch");
+    verify(shared,b,0,false,"slider restore mismatch");
+    verify(fixed,c,0,false,"independent property changed");
+    return result;
+}

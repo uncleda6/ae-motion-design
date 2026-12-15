@@ -1,0 +1,176 @@
+// ES3. Loading this file only defines AEMotion. Nothing is created on load.
+var AEMotion = (function () {
+    var mark = "// ae-motion-design v1\n";
+    function check(ok, msg) { if (!ok) throw new Error("AEMotion: " + msg); }
+    function num(x, def) {
+        if (typeof x === "undefined") x = def;
+        check(typeof x === "number" && isFinite(x), "expected finite number");
+        return x;
+    }
+    function nonneg(x, def) {
+        x = num(x, def); check(x >= 0, "negative duration or delay"); return x;
+    }
+    function dur(x) { x = num(x); check(x > 0, "duration must be positive"); return x; }
+    function quoted(x) {
+        check(typeof x === "string" && x.length && !/[\x00-\x1f\u2028\u2029]/.test(x), "invalid layer or comp name");
+        return '"' + x.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+    }
+    function point(a) {
+        check(a && (a.length === 2 || a.length === 3), "expected [x,y] or [x,y,z]");
+        return "[" + num(a[0]) + "," + num(a[1]) + "," + num(a[2], 0) + "]";
+    }
+    function bind(p, expr) {
+        check(p && p.canSetExpression && typeof expr === "string" && expr.indexOf(mark) === 0, "invalid target or expression");
+        check(!p.expression && p.numKeys === 0, "target already animated: " + p.name);
+        try {
+            p.expression = expr;
+            check(p.expressionEnabled && !p.expressionError, p.name + " " + p.expressionError);
+        } catch (err) {
+            // Only rollback the empty destination that this call just claimed.
+            if (p.expression) p.expression = "";
+            throw err;
+        }
+        return p;
+    }
+    var names = ["AM Duration %", "AM Travel %", "AM Ease"];
+    function addControls(layer) {
+        var fx = layer.property("ADBE Effect Parade"), i, p;
+        check(layer.nullLayer && !layer.locked && fx && fx.numProperties === 0, "use a new empty, unlocked null");
+        for (i=0; i<names.length; i++) {
+            p = fx.addProperty("ADBE Slider Control");
+            p.name = names[i];
+            p.property(1).setValue(i===2 ? 6 : 100);
+        }
+        return layer;
+    }
+    function make(opts) {
+        opts = opts || {};
+        check(!opts.styleComp || opts.style, "styleComp requires style");
+        var base = mark + "function amC(x){return Math.max(0,Math.min(1,x));}\n";
+        if (opts.style) {
+            var host = opts.styleComp ? "comp(" + quoted(opts.styleComp) + ")" : "thisComp";
+            base += "var amRig=" + host + ".layer(" + quoted(opts.style) + ");\n" +
+                'var amD=Math.max(0.01,amRig.effect("AM Duration %")(1).value/100);\n' +
+                'var amG=Math.max(0,amRig.effect("AM Travel %")(1).value/100);\n' +
+                'var amP=Math.max(1,Math.min(12,amRig.effect("AM Ease")(1).value));\n';
+        } else base += "var amD=1,amG=1,amP=6;\n";
+        if (opts.lockDuration) base += "amD=1;\n";
+        var origin = opts.clock ? "thisComp.layer(" + quoted(opts.clock) + ").inPoint" : "inPoint";
+        if (opts.marker) {
+            var markers = opts.clock ? "thisComp.layer(" + quoted(opts.clock) + ").marker" : "thisComp.marker";
+            origin = "(" + markers + ".key(" + quoted(opts.marker) + ").time-" + nonneg(opts.lead,0) + "*amD)";
+        } else check(typeof opts.lead==="undefined","lead needs a named marker");
+        if (opts.secondsControl) {
+            check(opts.clock && !opts.marker, "secondsControl needs clock and cannot be mixed with marker");
+            base += "var amT=thisComp.layer(" + quoted(opts.clock) + ").effect(" + quoted(opts.secondsControl) + ")(1).value;\n";
+        } else base += "var amT=(time-" + origin + ")/amD;\n";
+        function easing(type) {
+            var fn = {
+                out:"(1-Math.pow(2,-amP*u))/(1-Math.pow(2,-amP))",
+                smooth:"u*u*(3-2*u)",
+                fast:"1-Math.pow(1-u,3)",
+                hit:"u*u",
+                steady:"u",
+                back:"1-Math.pow(1-u,3)*(1-3.1*u)",
+                spring:"1-Math.pow(1-u,3)*Math.exp(-2*u)*(Math.cos(11*u)+5/11*Math.sin(11*u))"
+            }[type || "out"];
+            check(typeof fn === "string", "unknown curve: " + type);
+            return "function amE(x){var u=amC(x);return u<=0?0:(u>=1?1:" + fn + ");}\n";
+        }
+        function timed(seconds, delay, curve, extra) {
+            return base + easing(curve) + "var amU=amC((amT-" + nonneg(delay,0) +
+                (extra || "") + ")/" + dur(seconds) + "),amK=amE(amU);\n";
+        }
+        function move(offset, seconds, delay, curve, arc) {
+            return timed(seconds, delay, curve) + "var amV=" + point(offset) +
+                ",amQ=(1-amK)*amG,amY=value[1]+amV[1]*amQ-(" + num(arc,0) +
+                ")*4*amK*(1-amK)*amG;\n" +
+                "var amX=value[0]+amV[0]*amQ;\n" +
+                "value.length>2?[amX,amY,value[2]+amV[2]*amQ]:[amX,amY];";
+        }
+        function scale(from, to, seconds, delay, curve, axis) {
+            check(!axis || axis==="x" || axis==="y", "axis must be x or y");
+            return timed(seconds, delay, curve) + "var amS=" + nonneg(from) + "*(1-amK)+" +
+                nonneg(to) + "*amK,amX=" + (axis==="y" ? "1" : "amS") +
+                ",amY=" + (axis==="x" ? "1" : "amS") + ";\n" +
+                "value.length>2?[value[0]*amX,value[1]*amY,value[2]*" +
+                (axis?"1":"amS") + "]:[value[0]*amX,value[1]*amY];";
+        }
+        function alpha(rise, fall, delay, end) {
+            // 'end' is in motion-clock seconds. Default exit uses this layer's last visible frame.
+            rise=nonneg(rise,0); fall=nonneg(fall,0); delay=nonneg(delay,0);
+            var head = rise ? "(1-Math.pow(1-amC((amT-"+delay+")/"+rise+"),3))" : "(amT>="+delay+"?1:0)";
+            var left = typeof end==="undefined" ? "((outPoint-time-thisComp.frameDuration)/amD)" : "("+nonneg(end)+"-amT)";
+            var tail = fall ? "amC("+left+"/"+fall+")" : (typeof end==="undefined"?"1":"("+left+">0?1:0)");
+            if(typeof end!=="undefined") check(end>delay && end>=delay+rise+fall-1e-8, "envelope has no room");
+            return base + "value*" + head + "*" + tail + ";";
+        }
+        function words(seconds, gap, delay) {
+            return timed(seconds,delay,"out","-(textIndex-1)*"+nonneg(gap,0.06)) +
+                "var amW=100*(1-amK);[amW,amW,amW];";
+        }
+        function trim(seconds,delay,curve) {
+            return timed(seconds,delay,curve||"out")+"100*amC(amK);";
+        }
+        function camera(settle, push, seconds, delay) {
+            return timed(seconds,delay,"out") + "var amH=amC((amT-"+nonneg(delay,0)+"-"+dur(seconds)+
+                ")/Math.max(thisComp.frameDuration,(outPoint-"+origin+")/amD-"+nonneg(delay,0)+"-"+seconds+"));\n" +
+                "var amZ=1+amG*(("+num(settle)+")*(1-amK)+("+num(push)+")*amH*amH*(3-2*amH))/100;\n" +
+                "value.length>2?[value[0]*amZ,value[1]*amZ,value[2]*amZ]:[value[0]*amZ,value[1]*amZ];";
+        }
+        function route(points, times, curve) {
+            // [start,end] = one continuous journey. Per-vertex times = stops tied to the narration.
+            check(points && points.length>=2 && times && (times.length===2 || times.length===points.length), "route time count");
+            check(!curve || /^(out|fast|smooth|steady|hit)$/.test(curve), "use monotone travel");
+            var pts=[], lens=[0], ts=[], i, dx, dy, total=0;
+            for(i=0; i<points.length; i++) {
+                point(points[i]); check(points[i].length===2, "use local XY coordinates");
+                pts.push("["+points[i][0]+","+points[i][1]+"]");
+                if(i) {
+                    dx=points[i][0]-points[i-1][0]; dy=points[i][1]-points[i-1][1];
+                    total+=Math.sqrt(dx*dx+dy*dy); lens.push(total);
+                }
+            }
+            check(total>0 && isFinite(total), "empty path");
+            for(i=0;i<times.length;i++) {
+                ts.push(nonneg(times[i]));
+                if(i) check(ts[i]>ts[i-1], "arrival times must increase");
+            }
+            var travel = base + easing(curve||"smooth") + "var amL=["+lens.join(",")+"],amA=["+ts.join(",")+"],amI=1;\n";
+            if (ts.length===2) travel += "var amDist="+total+"*amE((amT-amA[0])/(amA[1]-amA[0]));\n";
+            else travel += "while(amI<amA.length-1 && amT>amA[amI]){amI++;}\n" +
+                "var amPart=amE((amT-amA[amI-1])/(amA[amI]-amA[amI-1]));\n" +
+                "var amDist=amL[amI-1]+amPart*(amL[amI]-amL[amI-1]);\n";
+            var xy=travel+"var amPts=["+pts.join(",")+"],amJ=1;\n" +
+                "while(amJ<amL.length-1 && amL[amJ]<amDist){amJ++;}\n" +
+                "var amF=amC((amDist-amL[amJ-1])/Math.max(1e-9,amL[amJ]-amL[amJ-1]));\n" +
+                "var amA0=amPts[amJ-1],amB0=amPts[amJ];\n" +
+                "var amX=amA0[0]+(amB0[0]-amA0[0])*amF,amY=amA0[1]+(amB0[1]-amA0[1])*amF;\n" +
+                "value.length>2?[amX,amY,value[2]]:[amX,amY];";
+            return {position:xy, trim:travel+"100*amDist/"+total+";",
+                wheel:function(radius,sign) {
+                    return travel+"value+amDist*("+num(sign,1)+")*180/(Math.PI*"+dur(radius)+");";
+                }};
+        }
+        return {move:move,scale:scale,alpha:alpha,words:words,trim:trim,camera:camera,route:route};
+    }
+    function addWords(layer, expr, group, factor) {
+        var tp=layer.property("ADBE Text Properties"), size, stack, anim, selector, pr, pos;
+        check(tp && !layer.locked, "use an unlocked text layer");
+        size=tp.property("ADBE Text Document").value.fontSize;
+        check(group==="words" || group==="characters" || group==="lines", "choose text units");
+        stack=tp.property("ADBE Text Animators");
+        check(stack.numProperties===0, "text animators already exist");
+        function current() {return layer.property("ADBE Text Properties").property("ADBE Text Animators").property(1);}
+        anim=stack.addProperty("ADBE Text Animator"); anim.name="AM Reveal";
+        // Indexed group mutations invalidate old references in ExtendScript.
+        pr=current().property("ADBE Text Animator Properties");
+        pos=pr.addProperty("ADBE Text Position 3D");
+        pos.setValue(pos.value.length===3?[0,size*nonneg(factor,0.55),0]:[0,size*nonneg(factor,0.55)]);
+        current().property("ADBE Text Animator Properties").addProperty("ADBE Text Opacity").setValue(0);
+        selector=current().property("ADBE Text Selectors").addProperty("ADBE Text Expressible Selector");
+        selector.property("ADBE Text Range Type2").setValue(group==="words"?3:(group==="lines"?4:1));
+        return bind(selector.property("ADBE Text Expressible Amount"),expr);
+    }
+    return {make:make,bind:bind,addControls:addControls,addWords:addWords};
+})();

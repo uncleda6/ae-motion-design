@@ -1,0 +1,91 @@
+// ES3. Inspect specified comps only. No changes to time, expressions, layers, save state or render queue.
+function auditAEMotion(comp, options) {
+    var opts=options||{}, seen={}, tag="// ae-motion-design ";
+    var report={comps:0, expressions:0, owned:0, evaluations:0, issues:[], disabledOther:[], paths:[]};
+    function issue(where,msg) {report.issues.push(where+" | "+String(msg));}
+    function test(p, label, times) {
+        var expression, own, j, t;
+        try {
+            if(!p.canSetExpression) return;
+            expression=p.expression;
+            if(!expression) return;
+            own=expression.indexOf(tag)===0;
+            report.expressions++; if(own) report.owned++;
+            report.paths.push(label);
+            if(!p.expressionEnabled) {
+                if(own || p.expressionError) issue(label, "disabled "+(p.expressionError||""));
+                else report.disabledOther.push(label);
+                return;
+            }
+            if(p.expressionError) issue(label,p.expressionError);
+            for(j=0;j<times.length;j++){
+                t=times[j];
+                try {
+                    p.valueAtTime(t,false); report.evaluations++;
+                    if(p.expressionError || !p.expressionEnabled) {
+                        issue(label,"at "+t+"s "+(p.expressionError||"disabled")); break;
+                    }
+                } catch(err) {issue(label,"at "+t+"s "+err);break;}
+            }
+        } catch(err2){issue(label,err2);}
+    }
+    function visit(p,label,times) {
+        var i, child;
+        if(p.propertyType===PropertyType.PROPERTY){test(p,label,times);return;}
+        for(i=1;i<=p.numProperties;i++){
+            try{
+                child=p.property(i);
+                if(child)visit(child,label+"/"+i+" "+child.name,times);
+            }catch(err){issue(label+"/"+i,err);}
+        }
+    }
+    function moments(layer,c,extra) {
+        var a=Math.max(0,layer.inPoint), b=Math.min(c.duration,layer.outPoint);
+        var dt=c.frameDuration, result=[], used={}, i;
+        function use(t){
+            if(typeof t!=="number" || !isFinite(t))throw new Error("sample time must be a number in seconds");
+            if(t>=a-1e-7 && t<b-1e-7 && !used[t.toFixed(6)]){
+                result.push(t); used[t.toFixed(6)]=true;
+            }
+        }
+        if(b>a){
+            use(a); use(Math.min(a+dt*3,(a+b)/2)); use((a+b)/2); use(Math.max(a,b-dt));
+            if(extra) for(i=0;i<extra.length;i++)use(extra[i]);
+        }
+        return result;
+    }
+    function scan(c, parent, extra) {
+        if(!(c instanceof CompItem))throw new Error("auditAEMotion expects a CompItem");
+        if(seen[c.id])return;
+        seen[c.id]=true; report.comps++;
+        var roots=["ADBE Transform Group","ADBE Text Properties","ADBE Root Vectors Group",
+            "ADBE Mask Parade","ADBE Effect Parade","ADBE Layer Overrides","ADBE Layer Styles",
+            "ADBE Material Options Group","ADBE Camera Options Group","ADBE Light Options Group",
+            "ADBE Audio Group","ADBE Time Remapping","ADBE Geometry Options Group"];
+        var n,i,layer,label,times,p,visited,src;
+        for(n=1;n<=c.numLayers;n++){
+            layer=c.layer(n); label=parent+c.name+" / "+n+" "+layer.name; visited={};
+            times=moments(layer,c,extra);
+            // A layer's indexed list can omit named groups such as Transform and Text.
+            for(i=1;i<=layer.numProperties;i++) {
+                try{p=layer.property(i);if(p){visited[p.matchName]=true;visit(p,label+"/"+p.name,times);}}
+                catch(err){issue(label+" #"+i,err);}
+            }
+            for(i=0;i<roots.length;i++){
+                if(visited[roots[i]])continue;
+                try{p=layer.property(roots[i]);if(p)visit(p,label+"/"+p.name,times);}
+                catch(err2){issue(label+"/"+roots[i],err2);}
+            }
+            if(opts.nested){
+                try{
+                    src=layer.source;
+                    if(src && src instanceof CompItem)scan(src,label+" > ",opts.byId && opts.byId[src.id]);
+                }catch(err3){issue(label,err3);}
+            }
+        }
+    }
+    scan(comp,"",opts.times);
+    if(typeof opts.expected==="number" && report.owned!==opts.expected)
+        issue(comp.name,"expected "+opts.expected+" AM expressions, saw "+report.owned);
+    return report;
+}
